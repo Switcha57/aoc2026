@@ -1,0 +1,16 @@
+# Secrets & local state
+.session
+.env
+.aoc_cache.json
+
+# AoC copyrighted inputs & statements
+day*/input.txt
+day*/statement.md
+day*/statement.html
+
+# Build artifacts & caches
+.build/
+__pycache__/
+*.pyc
+day*/solve
+day*/a.out
