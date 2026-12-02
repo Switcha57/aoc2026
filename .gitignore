@@ -1,5 +1,6 @@
 # Secrets & local state
 .session
+.user_agent
 .env
 .aoc_cache.json
 

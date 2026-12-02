@@ -27,11 +27,21 @@ DEFAULT_YEAR = 2026
 DEFAULT_DAYS = 12
 CACHE_FILE = ROOT_DIR / ".aoc_cache.json"
 SESSION_FILE = ROOT_DIR / ".session"
+USER_AGENT_FILE = ROOT_DIR / ".user_agent"
 ENV_FILE = ROOT_DIR / ".env"
 TEMPLATE_CPP = ROOT_DIR / "template.cpp"
 BUILD_DIR = ROOT_DIR / ".build"
 BASE_URL = "https://adventofcode.com"
-DEFAULT_USER_AGENT = "local-aoc2026-cli/1.0 (https://github.com/Switcha57)"
+MIN_REQUEST_INTERVAL_SECONDS = 3.0
+USER_AGENT_PLACEHOLDERS = (
+    "your_username",
+    "your-username",
+    "your_email",
+    "your-email",
+    "change_me",
+    "changeme",
+    "example.com",
+)
 
 
 class AoCError(Exception):
@@ -155,14 +165,34 @@ class _PlainArticleParser(HTMLParser):
             self.parts.append(data)
 
 
-def clean_session(raw: str) -> str:
+def _strip_quotes(raw: str) -> str:
     value = raw.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
         value = value[1:-1].strip()
+    return value
+
+
+def _read_dotenv_var(name: str, root_dir: Path = ROOT_DIR) -> str | None:
+    env_file = root_dir / ".env"
+    if not env_file.is_file():
+        return None
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip() == name:
+                return v
+    return None
+
+
+def clean_session(raw: str) -> str:
+    value = _strip_quotes(raw)
     if value.lower().startswith("session="):
-        value = value.split("=", 1)[1].strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-            value = value[1:-1].strip()
+        value = _strip_quotes(value.split("=", 1)[1])
     return value
 
 
@@ -178,20 +208,11 @@ def load_session(explicit: str | None = None, root_dir: Path = ROOT_DIR) -> str 
         if s:
             return s
 
-    env_file = root_dir / ".env"
-    if env_file.is_file():
-        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("export "):
-                line = line[len("export ") :].strip()
-            if "=" in line:
-                k, v = line.split("=", 1)
-                if k.strip() == "AOC_SESSION":
-                    s = clean_session(v)
-                    if s:
-                        return s
+    dotenv_val = _read_dotenv_var("AOC_SESSION", root_dir=root_dir)
+    if dotenv_val:
+        s = clean_session(dotenv_val)
+        if s:
+            return s
 
     session_file = root_dir / ".session"
     if session_file.is_file():
@@ -212,8 +233,66 @@ def require_session(explicit: str | None = None, root_dir: Path = ROOT_DIR) -> s
     return session
 
 
-def get_user_agent() -> str:
-    return os.environ.get("AOC_USER_AGENT", DEFAULT_USER_AGENT)
+def is_placeholder_user_agent(value: str) -> bool:
+    lower = value.lower()
+    return any(token in lower for token in USER_AGENT_PLACEHOLDERS)
+
+
+def load_user_agent(explicit: str | None = None, root_dir: Path = ROOT_DIR) -> str | None:
+    for raw in (
+        explicit,
+        os.environ.get("AOC_USER_AGENT"),
+        _read_dotenv_var("AOC_USER_AGENT", root_dir=root_dir),
+    ):
+        if raw:
+            val = _strip_quotes(raw)
+            if val:
+                return val
+
+    ua_file = root_dir / ".user_agent"
+    if ua_file.is_file():
+        val = _strip_quotes(ua_file.read_text(encoding="utf-8"))
+        if val:
+            return val
+
+    return None
+
+
+def get_user_agent(explicit: str | None = None, root_dir: Path = ROOT_DIR) -> str:
+    ua = load_user_agent(explicit, root_dir=root_dir)
+    if not ua or is_placeholder_user_agent(ua):
+        raise AoCError(
+            "Advent of Code requires a custom User-Agent with your contact info (repo URL or email).\n"
+            "Configure your own via one of:\n"
+            '  1. Copy .env.example to .env and set AOC_USER_AGENT="aoc2026-cli/1.0 (https://github.com/you)"\n'
+            '  2. Export AOC_USER_AGENT="aoc2026-cli/1.0 (you@domain.tld)"\n'
+            '  3. Run: ./aoc.py login --user-agent "aoc2026-cli/1.0 (https://github.com/you)"'
+        )
+    return ua
+
+
+def throttle_request(
+    *,
+    cache_file: Path = CACHE_FILE,
+    min_interval: float = MIN_REQUEST_INTERVAL_SECONDS,
+    now_fn: Any = time.time,
+    sleep_fn: Any = time.sleep,
+) -> float:
+    """Enforce a minimum delay between outbound HTTP calls, persisted in .aoc_cache.json."""
+    cache = load_cache(cache_file)
+    last_request_at = float(cache.get("last_request_at", 0.0) or 0.0)
+    now = float(now_fn())
+    elapsed = now - last_request_at
+    slept = 0.0
+    if last_request_at > 0.0 and elapsed < min_interval:
+        slept = min_interval - elapsed
+        if slept >= 0.5:
+            print(f"Throttling outbound request ({slept:.1f}s)...", file=sys.stderr)
+        sleep_fn(slept)
+        now = float(now_fn())
+    cache["last_request_at"] = now
+    save_cache(cache, cache_file)
+    return slept
 
 
 def http_request(
@@ -223,6 +302,7 @@ def http_request(
     method: str = "GET",
     data: dict[str, str] | None = None,
     timeout: int = 20,
+    cache_file: Path = CACHE_FILE,
 ) -> tuple[int, str]:
     headers = {"User-Agent": get_user_agent()}
     if session:
@@ -232,6 +312,8 @@ def http_request(
     if data is not None:
         encoded_data = urllib.parse.urlencode(data).encode("utf-8")
         headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+    throttle_request(cache_file=cache_file)
 
     req = urllib.request.Request(url, data=encoded_data, headers=headers, method=method)
     try:
@@ -319,16 +401,17 @@ def parse_submission_response(html_text: str) -> SubmissionResult:
 
 def load_cache(cache_file: Path = CACHE_FILE) -> dict[str, Any]:
     if not cache_file.is_file():
-        return {"cooldown_until": 0.0, "puzzles": {}}
+        return {"cooldown_until": 0.0, "last_request_at": 0.0, "puzzles": {}}
     try:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            return {"cooldown_until": 0.0, "puzzles": {}}
+            return {"cooldown_until": 0.0, "last_request_at": 0.0, "puzzles": {}}
         data.setdefault("cooldown_until", 0.0)
+        data.setdefault("last_request_at", 0.0)
         data.setdefault("puzzles", {})
         return data
     except json.JSONDecodeError:
-        return {"cooldown_until": 0.0, "puzzles": {}}
+        return {"cooldown_until": 0.0, "last_request_at": 0.0, "puzzles": {}}
 
 
 def save_cache(cache: dict[str, Any], cache_file: Path = CACHE_FILE) -> None:
@@ -688,6 +771,7 @@ def submit_answer(
         session=session,
         method="POST",
         data={"level": str(part), "answer": answer},
+        cache_file=cache_file,
     )
 
     if status_code >= 500:
@@ -696,6 +780,7 @@ def submit_answer(
         )
 
     result = parse_submission_response(body)
+    cache = load_cache(cache_file)
     record_submission_result(cache, year, day, part, answer, result)
     save_cache(cache, cache_file)
 
@@ -710,6 +795,24 @@ def submit_answer(
 
 
 def cmd_login(args: argparse.Namespace) -> int:
+    ua = args.user_agent
+    if ua:
+        ua = _strip_quotes(ua)
+        if not ua or is_placeholder_user_agent(ua):
+            raise AoCError("Please provide a real User-Agent with your own contact info (repo URL or email).")
+        USER_AGENT_FILE.write_text(ua + "\n", encoding="utf-8")
+        print(f"Saved User-Agent to {USER_AGENT_FILE}.")
+    else:
+        existing_ua = load_user_agent()
+        if not existing_ua or is_placeholder_user_agent(existing_ua):
+            prompted_ua = _strip_quotes(
+                input("User-Agent contact (e.g. aoc2026-cli/1.0 (https://github.com/you)): ")
+            )
+            if not prompted_ua or is_placeholder_user_agent(prompted_ua):
+                raise AoCError("A custom User-Agent with your contact info is required.")
+            USER_AGENT_FILE.write_text(prompted_ua + "\n", encoding="utf-8")
+            print(f"Saved User-Agent to {USER_AGENT_FILE}.")
+
     raw = args.cookie or args.session
     if not raw:
         raw = getpass.getpass("Paste Advent of Code session cookie: ")
@@ -947,8 +1050,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_login = sub.add_parser("login", help="Save and verify your AoC session cookie in .session")
+    p_login = sub.add_parser("login", help="Save User-Agent and verify your AoC session cookie")
     p_login.add_argument("cookie", nargs="?", help="Session cookie value (omit to prompt securely)")
+    p_login.add_argument("--user-agent", help="Custom User-Agent with your contact info (saved to .user_agent)")
     p_login.add_argument("--no-verify", action="store_true", help="Save without verifying against AoC")
     p_login.set_defaults(func=cmd_login)
 

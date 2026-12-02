@@ -32,6 +32,83 @@ class TestSessionLoading(unittest.TestCase):
                 self.assertEqual(aoc.load_session("explicit_val", root_dir=root), "explicit_val")
 
 
+class TestUserAgent(unittest.TestCase):
+    def test_requires_custom_user_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(aoc.AoCError):
+                    aoc.get_user_agent(root_dir=root)
+
+    def test_rejects_placeholder_user_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env").write_text(
+                'AOC_USER_AGENT="aoc2026-cli/1.0 (https://github.com/YOUR_USERNAME)"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(aoc.AoCError):
+                    aoc.get_user_agent(root_dir=root)
+
+    def test_priority_explicit_env_dotenv_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".user_agent").write_text("from-file (alice@alice.dev)\n", encoding="utf-8")
+            (root / ".env").write_text('AOC_USER_AGENT="from-dotenv (alice@alice.dev)"\n', encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(aoc.get_user_agent(root_dir=root), "from-dotenv (alice@alice.dev)")
+                (root / ".env").unlink()
+                self.assertEqual(aoc.get_user_agent(root_dir=root), "from-file (alice@alice.dev)")
+
+            with mock.patch.dict(os.environ, {"AOC_USER_AGENT": "from-env (alice@alice.dev)"}, clear=True):
+                self.assertEqual(aoc.get_user_agent(root_dir=root), "from-env (alice@alice.dev)")
+                self.assertEqual(
+                    aoc.get_user_agent("explicit (alice@alice.dev)", root_dir=root),
+                    "explicit (alice@alice.dev)",
+                )
+
+
+class TestThrottle(unittest.TestCase):
+    def test_throttles_consecutive_requests_and_persists_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = Path(td) / ".aoc_cache.json"
+            clock = [1000.0]
+            sleeps: list[float] = []
+
+            def fake_now() -> float:
+                return clock[0]
+
+            def fake_sleep(seconds: float) -> None:
+                sleeps.append(seconds)
+                clock[0] += seconds
+
+            # First call does not sleep
+            slept1 = aoc.throttle_request(
+                cache_file=cache_file, min_interval=3.0, now_fn=fake_now, sleep_fn=fake_sleep
+            )
+            self.assertEqual(slept1, 0.0)
+            self.assertEqual(sleeps, [])
+
+            # Second call 1.0s later sleeps 2.0s
+            clock[0] += 1.0
+            slept2 = aoc.throttle_request(
+                cache_file=cache_file, min_interval=3.0, now_fn=fake_now, sleep_fn=fake_sleep
+            )
+            self.assertAlmostEqual(slept2, 2.0)
+            self.assertEqual(len(sleeps), 1)
+            self.assertAlmostEqual(sleeps[0], 2.0)
+
+            # Third call 5.0s later does not sleep
+            clock[0] += 5.0
+            slept3 = aoc.throttle_request(
+                cache_file=cache_file, min_interval=3.0, now_fn=fake_now, sleep_fn=fake_sleep
+            )
+            self.assertEqual(slept3, 0.0)
+            self.assertEqual(len(sleeps), 1)
+
+
 class TestResponseParsing(unittest.TestCase):
     def test_correct(self) -> None:
         html = "<main><article><p>That's the right answer! You are one gold star closer.</p></article></main>"
