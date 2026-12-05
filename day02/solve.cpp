@@ -50,7 +50,7 @@ long long solve_part2(const vector<string>& lines) {
     for (int i = 0; i < WORLD.size(); i++) {
         mp[WORLD[i]]=i;
     }
-    vector<char> visit_order = {'r',  'v','b', 'g', 'y', 'o'};
+    vector<char> visit_order = {'r','v','b', 'g', 'y', 'o'};
     long long ans = 0;
     char last = 'r';
     for (int i = 0; i < visit_order.size(); i++) {
